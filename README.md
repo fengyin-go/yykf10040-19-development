@@ -71,6 +71,33 @@ npm run dev
 | 整改记录 | `rectify` | 整改记录 | 整改事项、责任班组、整改期限 |
 | 竣工移交 | `completion` | 竣工移交 | 移交项目、移交日期、接收单位 |
 
+## 止水闭水：按区段+轮次查找、凭证据号核销
+
+止水节点页在原有「部位文字检索」之外，新增**闭水记录查找与凭号核销**入口
+（`/water_stop` 页顶部的「闭水记录查找 · 凭证据号办理工序验收」面板）：
+
+- 查找条件为**实际区段**（如 `S4`，规范化后精确匹配，`S4` 与 `S40` 互不混同）与
+  **闭水轮次**（`2` / `第二轮` 均可），证据号可空，用于旧号回查版本链。
+- 闭水记录以 `区段|轮次|证据号` 组成证据链；施工员「更正」时追加新版本，旧版本置为
+  `已失效` 并指向接续版本。同区同轮且仍合格的更正，就是原选中窗口可直接采用的接续结果；
+  更正为不合格时验收被拦截，需施工员登记「补测」并凭新证据号再确认。
+- 监理携带闭水证据号办理工序验收：后端沿证据链解析**当前有效版本**，把当时采用的试验
+  整体快照写入工序验收单与核销台账（事后补记/更正/调整排序都不改历史来源）；
+  同一 `区段|轮次` 只记一次核销，重复提交原样回放首次结果；处理结果同步到止水节点待办。
+
+专用接口（业务规则均在 `app/services/water_stop.py`，路由在 `app/routers/water_stop.py`）：
+
+| 方法与路径 | 作用 |
+| --- | --- |
+| `GET /api/water_stop/closures?section=S4&round=2&evidence=T22` | 按实际区段+轮次精确查找证据链（含版本链、核销状态） |
+| `POST /api/water_stop/closures` | 登记闭水结果（`values` 含 区段/轮次/证据号/结论） |
+| `POST /api/water_stop/closures/{id}/correct` | 对当前有效版本提交同区同轮更正，生成接续版本 |
+| `POST /api/water_stop/closures/{id}/retest` | 登记补测（通常使用新证据号） |
+| `GET /api/water_stop/writeoffs` | 核销台账与历史来源快照 |
+| `POST /api/water_stop/acceptance` | 凭证据号（可带原选中 `closure_id` 与现有 `application_id`）办理验收核销 |
+| `POST /api/inspection/closure-accept` | 同一编排的工序验收侧别名入口 |
+| `POST /api/inspection/{id}/actions` `{"action":"确认闭水验收"}` | 通用动作入口，按验收单上的区段/轮次/证据号核销 |
+
 ## 约定
 
 - 全部模块共享`frontend/src/views/WorkbenchView.vue|tsx`和一套资源路由。

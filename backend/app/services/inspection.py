@@ -1,17 +1,67 @@
 """工序验收领域服务：验收确认前检查前置工序（材料/砼/钢筋），整改联动回写。"""
 from __future__ import annotations
 
+from datetime import datetime
 from typing import Any
 
 from app.services.base import BaseModuleService
 from app.store import store
 
 
+def mark_closure_confirmed(
+    entry: dict[str, Any],
+    *,
+    section: str,
+    round_no: int,
+    evidence_no: str,
+    source: dict[str, Any],
+    writeoff_id: int,
+    operator: str | None,
+    remark: str | None,
+) -> dict[str, Any]:
+    """凭闭水证据号办理工序验收确认。
+
+    关键点：把「当时实际采用的那一条闭水试验」整体快照进验收单，
+    此后补记、更正或调整结果排序都只影响闭水记录链，不回写这份历史来源。
+    """
+    used_id = source.get("id")
+    entry["status"] = "已确认"
+    entry["pending"] = False
+    entry["abnormal"] = False
+    entry["区段"] = section
+    entry["闭水轮次"] = round_no
+    entry["闭水证据号"] = evidence_no
+    entry["验收结果"] = (
+        f"闭水核销：{source.get('结论', '')}"
+        f"（证据号 {evidence_no}，采用闭水记录 #{used_id} "
+        f"v{source.get('版本', 1)}）"
+    )
+    if operator:
+        entry["验收人员"] = operator
+    entry["闭水核销"] = {
+        "核销键": f"{section}|{round_no}",
+        "核销记录id": writeoff_id,
+        "证据号": evidence_no,
+        "采用闭水记录id": used_id,
+        "采用版本": source.get("版本", 1),
+        "采用结论": source.get("结论"),
+        "来源快照": dict(source),
+        "办理人": operator or "监理",
+        "备注": remark or "",
+        "办理时间": datetime.now().isoformat(timespec="seconds"),
+    }
+    return entry
+
+
 class InspectionService(BaseModuleService):
     MODULE = "inspection"
     ENTITY = "工序验收"
     OPERATION_TERM = "确认验收"
-    LIST_FIELDS = ["工序名称", "验收日期", "验收结果", "验收人员", "登记编号", "负责人", "附注"]
+    # 末尾追加闭水核销联动字段：通用登记/列表会原样保留，供凭证据号验收回写。
+    LIST_FIELDS = [
+        "工序名称", "验收日期", "验收结果", "验收人员", "登记编号", "负责人", "附注",
+        "区段", "闭水轮次", "闭水证据号",
+    ]
     REQUIRED_FIELDS = ["工序名称", "验收日期", "验收结果"]
     STATUS_ORDER = ["草稿", "待确认", "已确认", "已撤回"]
     ACTION_RULES = {"确认验收": "已确认", "提交确认": "待确认", "撤回记录": "已撤回"}
@@ -61,3 +111,36 @@ class InspectionService(BaseModuleService):
         entry["pending"] = target not in ("已确认", self.STATUS_ORDER[-1])
         entry["abnormal"] = action in self.NEGATIVE_ACTIONS
         return entry, f"{self.ENTITY}已{action}"
+
+    def run_action(self, entry_id: int, action: str) -> tuple[dict[str, Any] | None, str]:
+        # 闭水证据核销是跨模块编排（闭水证据链 + 核销台账 + 工序验收 + 止水待办），
+        # 由 WaterStopService 在自己的多模块写事务里提交；不能套基类的 inspection
+        # 单模块事务，否则两个写事务会在 SQLite 写锁上互相等待。
+        if action in ("确认闭水验收", "凭闭水证据核销"):
+            entry = store.find(self.MODULE, entry_id)
+            if entry is None:
+                return None, f"{self.ENTITY} {entry_id} 不存在或已归档"
+            return self._run_closure_acceptance(entry)
+        return super().run_action(entry_id, action)
+
+    def _run_closure_acceptance(
+        self, entry: dict[str, Any]
+    ) -> tuple[dict[str, Any] | None, str]:
+        """通用工序验收动作入口：凭验收单上登记的区段/轮次/证据号办理闭水核销。"""
+        from app.services import service_for
+        from app.services.water_stop import ClosureBusinessError
+
+        water_stop = service_for("water_stop")
+        closure_id = entry.get("闭水记录id")
+        try:
+            result = water_stop.accept_closure(
+                section=entry.get("区段"),
+                round=entry.get("闭水轮次"),
+                evidence_no=entry.get("闭水证据号"),
+                closure_id=closure_id if isinstance(closure_id, int) else None,
+                application_id=entry.get("id"),
+                operator=entry.get("验收人员") or "监理",
+            )
+        except ClosureBusinessError as exc:
+            return None, str(exc)
+        return result.get("inspection") or entry, result["message"]

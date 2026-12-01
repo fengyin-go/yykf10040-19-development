@@ -9,6 +9,9 @@ import sqlite3
 
 from app.seed import SEED_ROWS
 
+# 闭水核销域使用的内部命名空间：与 18 个业务模块同库存储，但不作为业务模块出现在概览里。
+INTERNAL_MODULES = frozenset({"water_closure", "closure_writeoff"})
+
 
 class Store:
     def __init__(self):
@@ -32,16 +35,36 @@ class Store:
 
     @contextmanager
     def edit(self, module):
+        """单模块写事务，保持原有调用方式。"""
+        with self.edit_many(module) as buckets:
+            yield buckets[module]
+
+    @contextmanager
+    def edit_many(self, *modules: str):
+        """一个 SQLite 写事务内同时读写多个模块的 JSON 记录桶。
+
+        跨模块联动（闭水核销 -> 工序验收 -> 止水待办 -> 核销台账）必须在同一事务里完成，
+        否则嵌套 ``store.edit`` 会在同一连接锁上互相等待。
+        """
+        names = list(dict.fromkeys(modules))
         with closing(self.connect()) as db, db:
             db.execute("BEGIN IMMEDIATE")
-            records = self.read(db, module)
-            token = self.active.set((db, module, records))
-            try:
-                yield
+            buckets: dict[str, list] = {}
+            for module in names:
+                # 新命名空间可能还没有 modules 行，先补齐，避免结尾 UPDATE 命中 0 行丢数据。
                 db.execute(
-                    "UPDATE modules SET records=? WHERE name=?",
-                    (json.dumps(records, ensure_ascii=False), module),
+                    "INSERT OR IGNORE INTO modules(name, records) VALUES (?, '[]')",
+                    (module,),
                 )
+                buckets[module] = self.read(db, module)
+            token = self.active.set((db, buckets))
+            try:
+                yield buckets
+                for module, records in buckets.items():
+                    db.execute(
+                        "UPDATE modules SET records=? WHERE name=?",
+                        (json.dumps(records, ensure_ascii=False), module),
+                    )
             finally:
                 self.active.reset(token)
 
@@ -53,13 +76,15 @@ class Store:
         return json.loads(row[0]) if row else []
 
     def module_names(self):
-        return sorted(SEED_ROWS)
+        return sorted(name for name in SEED_ROWS if name not in INTERNAL_MODULES)
 
     def rows(self, module):
         active = self.active.get()
-        if active:
-            db, current, records = active
-            return records if module == current else self.read(db, module)
+        if active is not None:
+            db, buckets = active
+            if module in buckets:
+                return buckets[module]
+            return self.read(db, module)
         with closing(self.connect()) as db:
             return self.read(db, module)
 
@@ -72,6 +97,8 @@ class Store:
             for key, encoded in db.execute(
                 "SELECT name, records FROM modules ORDER BY name"
             ):
+                if key in INTERNAL_MODULES:
+                    continue
                 rows = json.loads(encoded)
                 modules.append(
                     dict(
